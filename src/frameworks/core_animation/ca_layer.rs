@@ -131,6 +131,15 @@ pub(crate) struct CALayerHostObject {
 }
 impl HostObject for CALayerHostObject {}
 
+// Wild Frontier writes directly to its WawaView's bitmap in a fixed 480x320
+// BGRX layout on non-Retina iPhones. Keep this workaround narrowly scoped.
+pub(super) fn is_wild_frontier_framebuffer(env: &Environment, delegate: id) -> bool {
+    env.bundle.bundle_identifier() == "kth.kr.wildfrontier"
+        && env.device_family() == crate::window::DeviceFamily::iPhone3GS
+        && delegate != nil
+        && env.objc.get_class_name(ObjC::read_isa(delegate, &env.mem)) == "WawaView"
+}
+
 impl CALayerHostObject {
     /// Snapshot render state without copying an entire EAGL readback frame.
     /// Pixel uploads invalidate gles_texture_is_up_to_date; forced EAGL
@@ -1002,6 +1011,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    let wild_frontier = is_wild_frontier_framebuffer(env, delegate);
     let &mut CALayerHostObject {
         cg_context,
         ref mut gles_texture_is_up_to_date,
@@ -1021,9 +1031,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     // and vector-drawn UI stay sharp on high-resolution displays. The
     // compositor samples the bitmap onto a proportionally larger quad, so
     // guest code still works in (unmultiplied) point coordinates.
-    let ui_scale: GuestUSize = env.options.ui_scale.get() as GuestUSize;
-    let scaled_width = int_width.checked_mul(ui_scale).unwrap();
-    let scaled_height = int_height.checked_mul(ui_scale).unwrap();
+    let ui_scale: GuestUSize = if wild_frontier { 1 } else { env.options.ui_scale.get() as GuestUSize };
+    let (scaled_width, scaled_height) = if wild_frontier {
+        (480, 320)
+    } else {
+        (int_width.checked_mul(ui_scale).unwrap(), int_height.checked_mul(ui_scale).unwrap())
+    };
 
     let need_new_context = cg_context.is_none_or(|existing|
             CGBitmapContextGetWidth(env, existing) != scaled_width ||

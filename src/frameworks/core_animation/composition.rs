@@ -11,7 +11,7 @@
 #![allow(clippy::zero_ptr)] // alas, as you know, opengl
 
 use super::ca_eagl_layer::find_fullscreen_eagl_layer;
-use super::ca_layer::{contents_rect_for_gravity, kCAGravityResize, CALayerHostObject};
+use super::ca_layer::{contents_rect_for_gravity, is_wild_frontier_framebuffer, kCAGravityResize, CALayerHostObject};
 use crate::frameworks::core_animation::animation;
 use crate::frameworks::core_graphics::cg_color::CGColorHostObject;
 use crate::frameworks::core_graphics::cg_geometry::{rect_intersection, CGRectNull};
@@ -1214,6 +1214,8 @@ unsafe fn composite_layer_recursive(
             .presented_pixels = Some((pixels, width, height));
     }
 
+    let wild_frontier = is_wild_frontier_framebuffer(env, host_obj.delegate_for_debug());
+
     // DIAG (TOUCHHLE_DUMP_LAYER_TREE=1): what an animated layer looks like to
     // the compositor. The layer-tree dump above reads the model layer, which
     // can be fully visible while an animation holds the presentation layer at
@@ -1550,6 +1552,19 @@ unsafe fn composite_layer_recursive(
             let (width, height, data) = cg_bitmap_context::get_data(&env.objc, cg_context);
             let size = width * height * 4;
             let pixels = env.mem.bytes_at(data.cast(), size);
+            // WawaView's drawRect writes blue, green, red, and leaves the
+            // fourth byte untouched. Its scanlines are in the opposite order
+            // from an ordinary CGContext backing store. Normalize only this
+            // layer at upload; do not change the guest's framebuffer.
+            let corrected;
+            let pixels = if wild_frontier && (width, height) == (480, 320) {
+                corrected = wild_frontier_bgrx_to_rgba(pixels, width as usize);
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| log!("Wild Frontier: applying opaque BGRX scanline correction (480x320)"));
+                corrected.as_slice()
+            } else {
+                pixels
+            };
             texture_size = Some(upload_rgba8_pixels(
                 gles.as_mut(),
                 pixels,
@@ -1830,6 +1845,24 @@ unsafe fn upload_slice<T: SafeWrite>(
         data.as_ptr() as *const _,
         usage,
     )
+}
+
+/// Convert direct-written BGRX rows to the compositor's RGBA backing order.
+fn wild_frontier_bgrx_to_rgba(pixels: &[u8], width: usize) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for row in pixels.chunks_exact(width * 4).rev() {
+        for pixel in row.chunks_exact(4) {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    rgba
+}
+
+#[test]
+fn wild_frontier_framebuffer_conversion() {
+    let input = [1, 2, 3, 0, 4, 5, 6, 64, 7, 8, 9, 0, 10, 11, 12, 128];
+    assert_eq!(wild_frontier_bgrx_to_rgba(&input, 2),
+        vec![9, 8, 7, 255, 12, 11, 10, 255, 3, 2, 1, 255, 6, 5, 4, 255]);
 }
 
 /// Upload RGBA8 `pixels` to the texture bound to `GL_TEXTURE_2D`.
